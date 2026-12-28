@@ -3,6 +3,7 @@ package traefik_token_checker
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -237,5 +238,139 @@ func TestOneDeadlineCoversBothTokens(t *testing.T) {
 	}
 	if f.handler.redisPool.Idle() != 0 {
 		t.Fatal("a connection that hit the deadline must not be pooled")
+	}
+}
+
+// captureInfo collects what LoggerINFO writes until the test ends.
+func captureInfo(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := LoggerINFO.Writer()
+	LoggerINFO.SetOutput(&buf)
+	t.Cleanup(func() { LoggerINFO.SetOutput(old) })
+	return &buf
+}
+
+func fakeJWT(payload string) string {
+	return "eyJhbGciOiJSUzI1NiJ9." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".c2lnbmF0dXJl"
+}
+
+func TestMicroserviceTokenBlacklistedToo(t *testing.T) {
+	f := newFixture(t, nil)
+	f.srv.SetExists(redistest.Blacklisted, 0)
+	buf := captureInfo(t)
+
+	token := fakeJWT(`{"jti":"j-2","origin_microservice":"svc-jobs"}`)
+	rec := f.do(map[string]string{"Authorization-Microservice": "JWT " + token})
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	if atomic.LoadInt32(f.forwards) != 0 {
+		t.Fatal("blacklisted request must not be forwarded")
+	}
+	for _, want := range []string{"header=Authorization-Microservice", `jti="j-2"`, `user_id=""`, `origin_microservice="svc-jobs"`} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("log line misses %s: %q", want, buf.String())
+		}
+	}
+}
+
+func TestEveryTokenIsLookedUp(t *testing.T) {
+	f := newFixture(t, nil)
+
+	rec := f.do(map[string]string{
+		"Authorization":              "JWT a",
+		"Developer-token":            "JWT b",
+		"Authorization-Microservice": "JWT c",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if got := f.srv.ExistsCommands(); got != 3 {
+		t.Fatalf("looked up %d tokens, want 3", got)
+	}
+}
+
+func TestHungRedisFailsOpenForMicroserviceToken(t *testing.T) {
+	f := newFixture(t, nil)
+	f.srv.SetExists(redistest.Hang, 0)
+
+	if rec := f.do(map[string]string{"Authorization-Microservice": "JWT a"}); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want the request let through", rec.Code)
+	}
+}
+
+func TestBlockedTokenIsLoggedWithoutTheToken(t *testing.T) {
+	f := newFixture(t, nil)
+	f.srv.SetExists(redistest.Blacklisted, 0)
+	buf := captureInfo(t)
+
+	token := fakeJWT(`{"jti":"j-1","user_id":"user_abc","email":"a@example.com"}`)
+	f.do(map[string]string{"Authorization": "JWT " + token, "Cf-Connecting-Ip": "203.0.113.7"})
+
+	out := buf.String()
+	want := `blocked_token header=Authorization jti="j-1" user_id="user_abc" origin_microservice="" ip="203.0.113.7" host="example.com"`
+	if !strings.Contains(out, want) {
+		t.Fatalf("log = %q, want it to contain %q", out, want)
+	}
+	if strings.Count(out, "\n") != 1 {
+		t.Fatalf("want exactly one line, got %q", out)
+	}
+	for _, part := range append(strings.Split(token, "."), "a@example.com") {
+		if strings.Contains(out, part) {
+			t.Fatalf("log line leaked %q: %q", part, out)
+		}
+	}
+}
+
+func TestBlockedLogUsesPeerAddressWithoutCloudflare(t *testing.T) {
+	f := newFixture(t, nil)
+	f.srv.SetExists(redistest.Blacklisted, 0)
+	buf := captureInfo(t)
+
+	f.do(map[string]string{"Authorization": "JWT abc"})
+
+	// httptest requests come from 192.0.2.1:1234.
+	if !strings.Contains(buf.String(), `ip="192.0.2.1"`) {
+		t.Fatalf("want the peer address, got %q", buf.String())
+	}
+}
+
+func TestUnreadableTokenIsStillBlockedAndLogged(t *testing.T) {
+	for _, token := range []string{"abc", "a.!!!.c", fakeJWT("not json"), fakeJWT(`{"jti":5}`)} {
+		f := newFixture(t, nil)
+		f.srv.SetExists(redistest.Blacklisted, 0)
+		buf := captureInfo(t)
+
+		if rec := f.do(map[string]string{"Authorization": "JWT " + token}); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("token %q: status = %d, want 401", token, rec.Code)
+		}
+		if !strings.Contains(buf.String(), `blocked_token header=Authorization jti="" user_id=""`) {
+			t.Fatalf("token %q: unexpected log %q", token, buf.String())
+		}
+	}
+}
+
+func TestBlockedLogCannotBeSplitByTheClient(t *testing.T) {
+	f := newFixture(t, nil)
+	f.srv.SetExists(redistest.Blacklisted, 0)
+	buf := captureInfo(t)
+
+	f.do(map[string]string{"Authorization": "JWT abc", "Cf-Connecting-Ip": "1.1.1.1\nfake line"})
+
+	if strings.Count(buf.String(), "\n") != 1 {
+		t.Fatalf("client value split the log line: %q", buf.String())
+	}
+}
+
+func TestForwardedRequestIsNotLoggedAsBlocked(t *testing.T) {
+	f := newFixture(t, nil)
+	buf := captureInfo(t)
+
+	f.do(map[string]string{"Authorization": "JWT abc"})
+
+	if buf.Len() != 0 {
+		t.Fatalf("unexpected log %q", buf.String())
 	}
 }

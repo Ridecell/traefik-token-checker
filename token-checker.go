@@ -3,6 +3,8 @@ package traefik_token_checker
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -43,6 +45,13 @@ func CreateConfig() *Config {
 	}
 }
 
+// Request headers that can carry a token.
+const (
+	authHeader         = "Authorization"
+	developerHeader    = "Developer-token"
+	microserviceHeader = "Authorization-Microservice"
+)
+
 type JWT struct {
 	next          http.Handler
 	name          string
@@ -54,6 +63,8 @@ type JWT struct {
 
 var (
 	LoggerDEBUG = log.New(io.Discard, "DEBUG: tokenChecker: ", log.Ldate|log.Ltime|log.Lshortfile)
+	// LoggerINFO is written at every log level. It is only for blocked tokens.
+	LoggerINFO  = log.New(os.Stdout, "INFO: tokenChecker: ", log.Ldate|log.Ltime|log.Lshortfile)
 	LoggerERROR = log.New(io.Discard, "ERROR: tokenChecker: ", log.Ldate|log.Ltime|log.Lshortfile)
 )
 
@@ -103,25 +114,41 @@ func hasJWTPrefix(v string) bool {
 	return strings.HasPrefix(v, "JWT ")
 }
 
-func (jwt *JWT) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-	authToken := req.Header.Get("Authorization")
-	devToken := req.Header.Get("Developer-token")
+// headerToken is a token found on a request and the header that carried it.
+type headerToken struct {
+	header string
+	value  string
+}
 
-	// Only "JWT ..." values are looked up in Redis. Any other value is let
-	// through without touching Redis, so it must not take a connection either.
-	if hasJWTPrefix(authToken) || hasJWTPrefix(devToken) {
+// requestTokens returns the tokens to look up in Redis. Only "JWT ..." values
+// count: any other value is let through without touching Redis.
+func requestTokens(req *http.Request) []headerToken {
+	var tokens []headerToken
+	for _, header := range []string{authHeader, developerHeader, microserviceHeader} {
+		if value := req.Header.Get(header); hasJWTPrefix(value) {
+			tokens = append(tokens, headerToken{header: header, value: value})
+		}
+	}
+	return tokens
+}
+
+func (jwt *JWT) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+	tokens := requestTokens(req)
+
+	// Without a token there is nothing to look up, so do not take a connection.
+	if len(tokens) > 0 {
 		start := time.Now()
 		conn, err := jwt.redisPool.Get()
 		getConn := time.Since(start)
 		if err != nil {
 			LoggerERROR.Printf("Error getting Redis connection: %v", err)
-			jwt.logIfSlow(start, getConn, authToken, devToken, "get_conn_error")
+			jwt.logIfSlow(start, getConn, req, "get_conn_error")
 			jwt.next.ServeHTTP(rw, req)
 			return
 		}
 
-		// If Either of the token is not valid, then block the request
-		valid, connErr := jwt.checkTokens(conn, authToken, devToken)
+		// If any of the tokens is blacklisted, then block the request
+		blocked, connErr := jwt.findBlacklisted(conn, tokens)
 		if connErr != nil {
 			// The connection timed out or broke. Its state is unknown, so never reuse it.
 			jwt.redisPool.Discard(conn)
@@ -133,13 +160,13 @@ func (jwt *JWT) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		switch {
 		case connErr != nil:
 			outcome = "io_error"
-		case !valid:
+		case blocked != nil:
 			outcome = "blacklisted"
 		}
-		jwt.logIfSlow(start, getConn, authToken, devToken, outcome)
+		jwt.logIfSlow(start, getConn, req, outcome)
 
-		if !valid {
-			LoggerDEBUG.Println("Blacklisted token detected, blocking request")
+		if blocked != nil {
+			logBlocked(req, *blocked)
 			rw.Header().Set("Content-Type", "application/json")
 			if req.Header.Get("origin") != "" {
 				// To avoid CORS error on browser level (Refer issue CAR-27637), we pass Access-Control-Allow-Origin header with Origin domain.
@@ -154,43 +181,86 @@ func (jwt *JWT) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	jwt.next.ServeHTTP(rw, req)
 }
 
+// tokenClaims are the claims that say whose token it is. User tokens carry
+// user_id, microservice tokens carry origin_microservice.
+type tokenClaims struct {
+	JTI                string `json:"jti"`
+	UserID             string `json:"user_id"`
+	OriginMicroservice string `json:"origin_microservice"`
+}
+
+// parseClaims reads the claims without verifying the signature, so use them for
+// logging only. Claims that cannot be read are left empty.
+func parseClaims(rawToken string) tokenClaims {
+	var claims tokenClaims
+	parts := strings.Split(strings.TrimPrefix(rawToken, "JWT "), ".")
+	if len(parts) != 3 {
+		return claims
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return claims
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		LoggerDEBUG.Println("Could not read the claims of a blacklisted token")
+	}
+	return claims
+}
+
+// clientIP is the address Cloudflare saw, or the peer address for requests that
+// did not come through Cloudflare.
+func clientIP(req *http.Request) string {
+	if ip := req.Header.Get("Cf-Connecting-Ip"); ip != "" {
+		return ip
+	}
+	host, _, err := net.SplitHostPort(req.RemoteAddr)
+	if err != nil {
+		return req.RemoteAddr
+	}
+	return host
+}
+
+// logBlocked writes one line per blocked request. Alerts search for
+// "blocked_token", so keep that word. It never records the token itself. Values
+// are quoted because the client controls some of them.
+func logBlocked(req *http.Request, token headerToken) {
+	claims := parseClaims(token.value)
+	LoggerINFO.Printf("blocked_token header=%s jti=%q user_id=%q origin_microservice=%q ip=%q host=%q",
+		token.header, claims.JTI, claims.UserID, claims.OriginMicroservice, clientIP(req), req.Host)
+}
+
 // logIfSlow reports a slow Redis step. It records only durations and whether
 // each header was present, never the header values.
-func (jwt *JWT) logIfSlow(start time.Time, getConn time.Duration, authToken, devToken, outcome string) {
+func (jwt *JWT) logIfSlow(start time.Time, getConn time.Duration, req *http.Request, outcome string) {
 	total := time.Since(start)
 	if total < jwt.slowThreshold {
 		return
 	}
-	LoggerERROR.Printf("slow redis step: total=%s get_conn=%s authorization=%t developer_token=%t outcome=%s",
-		total, getConn, authToken != "", devToken != "", outcome)
+	LoggerERROR.Printf("slow redis step: total=%s get_conn=%s authorization=%t developer_token=%t microservice_token=%t outcome=%s",
+		total, getConn, req.Header.Get(authHeader) != "", req.Header.Get(developerHeader) != "",
+		req.Header.Get(microserviceHeader) != "", outcome)
 }
 
-// checkTokens reports whether the request may proceed. A non-nil error means
-// the connection can no longer be trusted; the request is then let through
-// (fail open), exactly as before.
-func (jwt *JWT) checkTokens(conn net.Conn, authToken, devToken string) (bool, error) {
+// findBlacklisted returns the first blacklisted token, or nil when the request
+// may proceed. A non-nil error means the connection can no longer be trusted;
+// the request is then let through (fail open).
+func (jwt *JWT) findBlacklisted(conn net.Conn, tokens []headerToken) (*headerToken, error) {
 	// One deadline for the whole lookup, however many tokens it covers.
 	deadline := time.Now().Add(jwt.redisTimeout)
 
-	valid, err := jwt.isTokenValid(conn, authToken, deadline)
-	if err != nil {
-		return true, err
-	}
-	if valid {
-		valid, err = jwt.isTokenValid(conn, devToken, deadline)
+	for i := range tokens {
+		valid, err := jwt.isTokenValid(conn, tokens[i].value, deadline)
 		if err != nil {
-			return true, err
+			return nil, err
+		}
+		if !valid {
+			return &tokens[i], nil
 		}
 	}
-
-	return valid, nil
+	return nil, nil
 }
 
 func (jwt *JWT) isTokenValid(conn net.Conn, rawToken string, deadline time.Time) (bool, error) {
-	if !hasJWTPrefix(rawToken) {
-		return true, nil
-	}
-
 	token := strings.TrimPrefix(rawToken, "JWT ")
 
 	// Without a deadline a connection that stops answering blocks this request
