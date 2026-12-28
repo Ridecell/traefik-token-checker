@@ -1,6 +1,6 @@
 # Traefik Token Checker
 
-**Traefik Token Checker** is a Traefik middleware plugin that inspects incoming HTTP requests for blacklisted JWT tokens or developer tokens stored in Redis. It acts as a gatekeeper, blocking requests with invalid or revoked tokens before they reach your backend services.
+**Traefik Token Checker** is a Traefik middleware plugin that inspects incoming HTTP requests for blacklisted user, developer or microservice tokens stored in Redis. It acts as a gatekeeper, blocking requests with invalid or revoked tokens before they reach your backend services.
 
 ---
 **There are two ways to develop plugins in Traefik:**
@@ -25,7 +25,7 @@
 ## 🔍 What It Does
 
 This plugin intercepts HTTP requests and:
-- Extracts `Authorization` and `Developer-token` headers.
+- Extracts the `Authorization`, `Developer-token` and `Authorization-Microservice` headers.
 - Parses the JWT token from these headers.
 - Checks if the token is blacklisted by querying Redis using the RESP protocol.
 - Blocks requests with blacklisted tokens and returns a 401 Unauthorized with a JSON error.
@@ -75,7 +75,20 @@ The blacklist check **fails open**: if Redis cannot be reached or does not answe
 When the Redis step of a request takes at least `SlowLogMs`, one `ERROR` level line is logged:
 
 ```
-ERROR: tokenChecker: ... slow redis step: total=151ms get_conn=385µs authorization=true developer_token=false outcome=io_error
+ERROR: tokenChecker: ... slow redis step: total=151ms get_conn=385µs authorization=true developer_token=false microservice_token=false outcome=io_error
 ```
 
 `outcome` is one of `ok`, `blacklisted`, `get_conn_error` or `io_error`. The line records durations and whether each header was present, never header or token values.
+
+## 🚫 Blocked token log
+
+Every rejected request writes one `INFO` line, whatever `LogLevel` is set to:
+
+```
+INFO: tokenChecker: ... blocked_token header=Authorization jti="6f1c..." user_id="user_abc" origin_microservice="" ip="203.0.113.7" host="api.example.com"
+```
+
+- Search or alert on `blocked_token`.
+- Microservice tokens have no `user_id`; `origin_microservice` names the service instead.
+- `ip` is the `Cf-Connecting-Ip` header, or the peer address when that header is missing. A client that reaches Traefik without going through Cloudflare can set this header to any value.
+- The token itself is never logged.
