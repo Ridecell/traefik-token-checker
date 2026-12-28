@@ -374,3 +374,59 @@ func TestForwardedRequestIsNotLoggedAsBlocked(t *testing.T) {
 		t.Fatalf("unexpected log %q", buf.String())
 	}
 }
+
+func TestTokenIsNormalizedBeforeLookup(t *testing.T) {
+	// 256 bytes, the length of an RS256 signature with a 2048 bit key.
+	raw := bytes.Repeat([]byte{0xfb, 0xef, 0x01, 0xff}, 64)
+	sig := base64.RawURLEncoding.EncodeToString(raw)
+	head := strings.TrimSuffix(fakeJWT(`{"jti":"j-1"}`), "c2lnbmF0dXJl")
+	token := head + sig
+	std := strings.NewReplacer("-", "+", "_", "/").Replace(sig)
+	// The last character holds unused bits, so its neighbour decodes the same.
+	stray := sig[:len(sig)-1] + string(sig[len(sig)-1]+1)
+
+	for name, value := range map[string]string{
+		"as issued":          "JWT " + token,
+		"two spaces":         "JWT  " + token,
+		"tab":                "JWT \t" + token,
+		"non-breaking space": "JWT \xa0" + token,
+		"trailing space":     "JWT " + token + " ",
+		"partial prefix":     "JJWT " + token,
+		"double prefix":      "JWTJWT " + token,
+		"padding":            "JWT " + token + "==",
+		"text after padding": "JWT " + token + "==AAAA",
+		"junk in signature":  "JWT " + head + sig[:9] + "!!!!" + sig[9:],
+		"stray pad":          "JWT " + head + sig[:8] + "=" + sig[8:],
+		"standard alphabet":  "JWT " + head + std,
+		"unused bits":        "JWT " + head + stray,
+	} {
+		f := newFixture(t, nil)
+		f.do(map[string]string{"Authorization": value})
+		if got := f.srv.LastKey(); got != token {
+			t.Errorf("%s: looked up %q, want the token as issued", name, got)
+		}
+	}
+}
+
+func TestDifferentTokensStayDifferent(t *testing.T) {
+	a, b := fakeJWT(`{"jti":"a"}`), fakeJWT(`{"jti":"b"}`)
+	if normalizeToken("JWT "+a) == normalizeToken("JWT "+b) {
+		t.Fatal("two tokens were normalized to the same value")
+	}
+	other := a[:len(a)-4] + "AAAA"
+	if normalizeToken("JWT "+a) == normalizeToken("JWT "+other) {
+		t.Fatal("two signatures were normalized to the same value")
+	}
+}
+
+func TestValueWithoutATokenIsForwardedWithoutLookup(t *testing.T) {
+	f := newFixture(t, nil)
+	for _, value := range []string{"JWT", "JWT  ", "JWT ==", "jwt abc", "Bearer abc"} {
+		if rec := f.do(map[string]string{"Authorization": value}); rec.Code != http.StatusOK {
+			t.Fatalf("%q: status = %d, want 200", value, rec.Code)
+		}
+	}
+	if got := f.srv.ExistsCommands(); got != 0 {
+		t.Fatalf("looked up %d values, want 0", got)
+	}
+}

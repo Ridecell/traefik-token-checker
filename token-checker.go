@@ -110,11 +110,78 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 	}, nil
 }
 
-func hasJWTPrefix(v string) bool {
-	return strings.HasPrefix(v, "JWT ")
+const (
+	tokenPrefix = "JWT "
+	// maxHeaderLen is the longest header line gunicorn accepts. Longer values are
+	// not normalized, so a client cannot make that step expensive.
+	maxHeaderLen = 8190
+)
+
+func isTokenChar(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+		r == '-' || r == '_' || r == '.'
 }
 
-// headerToken is a token found on a request and the header that carried it.
+func notTokenChar(r rune) bool { return !isTokenChar(r) }
+
+// normalizeToken returns the token of a "JWT <token>" header value exactly as it
+// was issued, because Redis is searched for that exact string. Backends parse the
+// header less strictly, so the same token can arrive written in several ways.
+// It returns "" when the value holds no token.
+func normalizeToken(value string) string {
+	i := strings.Index(value, tokenPrefix)
+	if i < 0 {
+		return ""
+	}
+	token := strings.TrimFunc(value[i+len(tokenPrefix):], notTokenChar)
+	if len(value) > maxHeaderLen || strings.Count(token, ".") != 2 {
+		return token
+	}
+	dot := strings.LastIndex(token, ".")
+	// The header and payload are signed as text, so only the signature can be
+	// written differently and still be valid.
+	return token[:dot+1] + normalizeSignature(token[dot+1:])
+}
+
+// normalizeSignature rewrites a base64 signature the way it was issued: URL-safe
+// alphabet, no padding, no other characters and no stray trailing bits.
+func normalizeSignature(sig string) string {
+	if _, err := base64.RawURLEncoding.Strict().DecodeString(sig); err == nil {
+		return sig
+	}
+	clean := make([]byte, 0, len(sig))
+	pads := 0
+	for i := 0; i < len(sig); i++ {
+		c := sig[i]
+		switch {
+		case c == '+':
+			c = '-'
+		case c == '/':
+			c = '_'
+		case c == '=':
+			// Complete padding ends the data, anything after it is ignored.
+			if quad := len(clean) % 4; quad >= 2 {
+				pads++
+				if quad+pads >= 4 {
+					i = len(sig)
+				}
+			}
+			continue
+		case c == '.' || !isTokenChar(rune(c)):
+			continue
+		}
+		clean = append(clean, c)
+		pads = 0
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(string(clean))
+	if err != nil {
+		return sig
+	}
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// headerToken is a normalized token found on a request and the header that
+// carried it.
 type headerToken struct {
 	header string
 	value  string
@@ -125,8 +192,8 @@ type headerToken struct {
 func requestTokens(req *http.Request) []headerToken {
 	var tokens []headerToken
 	for _, header := range []string{authHeader, developerHeader, microserviceHeader} {
-		if value := req.Header.Get(header); hasJWTPrefix(value) {
-			tokens = append(tokens, headerToken{header: header, value: value})
+		if token := normalizeToken(req.Header.Get(header)); token != "" {
+			tokens = append(tokens, headerToken{header: header, value: token})
 		}
 	}
 	return tokens
@@ -191,9 +258,9 @@ type tokenClaims struct {
 
 // parseClaims reads the claims without verifying the signature, so use them for
 // logging only. Claims that cannot be read are left empty.
-func parseClaims(rawToken string) tokenClaims {
+func parseClaims(token string) tokenClaims {
 	var claims tokenClaims
-	parts := strings.Split(strings.TrimPrefix(rawToken, "JWT "), ".")
+	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return claims
 	}
@@ -260,9 +327,7 @@ func (jwt *JWT) findBlacklisted(conn net.Conn, tokens []headerToken) (*headerTok
 	return nil, nil
 }
 
-func (jwt *JWT) isTokenValid(conn net.Conn, rawToken string, deadline time.Time) (bool, error) {
-	token := strings.TrimPrefix(rawToken, "JWT ")
-
+func (jwt *JWT) isTokenValid(conn net.Conn, token string, deadline time.Time) (bool, error) {
 	// Without a deadline a connection that stops answering blocks this request
 	// until the operating system gives up.
 	if err := conn.SetDeadline(deadline); err != nil {

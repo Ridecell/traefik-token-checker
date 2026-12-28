@@ -34,6 +34,7 @@ type Server struct {
 	hangAuth  bool
 	accepts   int
 	existsCmd int
+	lastKey   string
 }
 
 // Start listens on a random local port and serves until the test ends.
@@ -78,6 +79,13 @@ func (s *Server) ExistsCommands() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.existsCmd
+}
+
+// LastKey is the key of the most recent EXISTS command.
+func (s *Server) LastKey() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastKey
 }
 
 func (s *Server) Close() {
@@ -132,6 +140,9 @@ func (s *Server) serve(c net.Conn) {
 		case "EXISTS":
 			s.mu.Lock()
 			s.existsCmd++
+			if len(args) > 1 {
+				s.lastKey = args[1]
+			}
 			mode, delay := s.mode, s.delay
 			s.mu.Unlock()
 			if mode == Hang {
