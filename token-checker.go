@@ -240,7 +240,7 @@ func (jwt *JWT) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 				rw.Header().Set("Access-Control-Allow-Origin", req.Header.Get("origin"))
 			}
 			rw.WriteHeader(http.StatusUnauthorized)
-			rw.Write([]byte(`{"error_msg":"expired_jwt_token"}`))
+			rw.Write([]byte(`"expired_jwt_token"`))
 			return
 		}
 	}
