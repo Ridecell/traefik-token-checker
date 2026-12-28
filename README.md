@@ -70,7 +70,7 @@ The blacklist check **fails open**: if Redis cannot be reached or does not answe
 
 - Every Redis operation has a deadline: connecting (`RedisConnectTimeoutMs`) and the lookup itself (`RedisTimeoutMs`, shared by all tokens checked for the request). A Redis server that stops answering therefore delays a request by at most `RedisConnectTimeoutMs + RedisTimeoutMs` (1.25 s with the defaults, and only when a new connection is needed), not until the operating system gives up on the connection.
 - A connection that times out, errors or returns an unexpected reply is closed, never put back into the pool.
-- Redis is only contacted for header values that start with `JWT `. Requests without such a header never take a connection from the pool.
+- Redis is only contacted for header values that contain `JWT ` followed by a token. The token is normalized before the lookup. Requests without such a header never take a connection from the pool.
 
 When the Redis step of a request takes at least `SlowLogMs`, one `ERROR` level line is logged:
 
